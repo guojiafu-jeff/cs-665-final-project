@@ -1,3 +1,7 @@
 target
 .idea/
 JavaProjectTemplate.iml
+*.iml
+.DS_Store
+.env
+data/
