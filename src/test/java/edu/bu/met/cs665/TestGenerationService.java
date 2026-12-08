@@ -254,6 +254,308 @@ public class TestGenerationService {
         assertThrows(IllegalArgumentException.class, () -> service.quote(null));
     }
 
+    /**
+     * Product rule 5: a price above the confirm line stops the request until the user has confirmed it.
+     * Nothing is charged and no provider is called before that.
+     * A price that is exactly on the line needs no confirmation.
+     */
+    @Test
+    public void testAnExpensiveVideoWaitsForTheUserToConfirm() {
+        GenerationRequest first = GenerationRequest.builder(USER, Modality.VIDEO, "a cat surfing")
+                .durationSeconds(5).build();
+
+        GenerationResult asked = service.generate(first, SILENT);
+
+        assertEquals(Status.NEEDS_CONFIRMATION, asked.status());
+        assertEquals("video-balanced", asked.modelId());
+        assertEquals(Money.ofDollars("1.20"), asked.cost());
+        assertEquals(0, alpha.callCount());
+        assertEquals(Money.ofDollars("5.00"), service.balanceOf(USER));
+
+        GenerationRequest second = GenerationRequest.builder(USER, Modality.VIDEO, "a cat surfing")
+                .durationSeconds(5).confirmed(true).build();
+        GenerationResult done = service.generate(second, SILENT);
+
+        assertEquals(Status.COMPLETED, done.status());
+        assertEquals(Money.ofDollars("1.20"), done.cost());
+        assertEquals(Money.ofDollars("3.80"), service.balanceOf(USER));
+
+        service.updateBudgetPolicy(USER, new BudgetPolicy(
+                Money.ofDollars("1.20"), Money.ofDollars("10"), Duration.ofHours(24)));
+        GenerationRequest third = GenerationRequest.builder(USER, Modality.VIDEO, "a cat surfing")
+                .durationSeconds(5).build();
+        assertEquals(Status.COMPLETED, service.generate(third, SILENT).status());
+    }
+
+    /**
+     * Product rule 3: text is never held back for a confirmation.
+     * Even with a confirm line of a millionth of a dollar the text request runs.
+     */
+    @Test
+    public void testTextIsNeverHeldBackForAConfirmation() {
+        service.updateBudgetPolicy(USER, new BudgetPolicy(
+                new Money(1), Money.ofDollars("10"), Duration.ofHours(24)));
+
+        GenerationResult result = service.generate(textRequest(), SILENT);
+
+        assertEquals(Status.COMPLETED, result.status());
+    }
+
+    /**
+     * Product rule 6: a request that would take the spending of the last 24 hours over the limit is rejected.
+     * Spending exactly up to the limit is allowed.
+     * When the old charges are more than 24 hours back, requests run again.
+     */
+    @Test
+    public void testARequestOverTheSpendingLimitIsRejected() {
+        service.updateBudgetPolicy(USER, new BudgetPolicy(
+                Money.ofDollars("1"), Money.ofDollars("0.16"), Duration.ofHours(24)));
+        assertEquals(Status.COMPLETED, service.generate(imageRequest(), SILENT).status());
+        assertEquals(Status.COMPLETED, service.generate(imageRequest(), SILENT).status());
+
+        GenerationResult result = service.generate(imageRequest(), SILENT);
+
+        assertEquals(Status.REJECTED, result.status());
+        assertEquals(Reason.SPENDING_LIMIT, result.reason());
+        assertEquals(2, alpha.callCount());
+
+        clock.addAndGet(Duration.ofHours(2).toMillis());
+        assertEquals(Reason.SPENDING_LIMIT, service.generate(imageRequest(), SILENT).reason());
+
+        clock.addAndGet(Duration.ofHours(23).toMillis());
+        assertEquals(Status.COMPLETED, service.generate(imageRequest(), SILENT).status());
+    }
+
+    /**
+     * Product rule 6: the limit looks at the window the user set, and money that is on hold for a request that is still running counts as well.
+     */
+    @Test
+    public void testTheSpendingLimitUsesTheWindowTheUserSetAndCountsHolds() {
+        service.updateBudgetPolicy(USER, new BudgetPolicy(
+                Money.ofDollars("1"), Money.ofDollars("0.10"), Duration.ofHours(1)));
+        assertEquals(Status.COMPLETED, service.generate(imageRequest(), SILENT).status());
+        assertEquals(Reason.SPENDING_LIMIT, service.generate(imageRequest(), SILENT).reason());
+
+        clock.addAndGet(Duration.ofHours(2).toMillis());
+        assertTrue(accounts.walletOf(USER).hold("still-running", Money.ofDollars("0.05")));
+        assertEquals(Reason.SPENDING_LIMIT, service.generate(imageRequest(), SILENT).reason());
+
+        accounts.walletOf(USER).release("still-running");
+        assertEquals(Status.COMPLETED, service.generate(imageRequest(), SILENT).status());
+    }
+
+    /**
+     * Product rule 9: when a provider is down, the next provider that offers the model takes over.
+     * The progress of the video still reaches the listener, the user is charged once, and the ledger names the provider that did the work.
+     */
+    @Test
+    public void testTheNextProviderTakesOverAndTheUserIsChargedOnce() {
+        alpha.failNextCalls(1);
+        List<String> progress = new ArrayList<>();
+        GenerationListener listener = new GenerationListener() {
+            @Override
+            public void onChunk(String text) {
+                // a video has no text
+            }
+
+            @Override
+            public void onProgress(String message) {
+                progress.add(message);
+            }
+        };
+        GenerationRequest request = GenerationRequest.builder(USER, Modality.VIDEO, "a cat surfing")
+                .durationSeconds(2).build();
+
+        GenerationResult result = service.generate(request, listener);
+
+        assertEquals(Status.COMPLETED, result.status());
+        assertEquals("beta", result.providerId());
+        assertEquals("simulated://video/" + request.requestId(), result.output());
+        assertEquals(List.of("queued", "rendering"), progress);
+        assertEquals(1, alpha.callCount());
+        assertEquals(Money.ofDollars("0.48"), result.cost());
+        List<LedgerEntry> ledger = service.ledgerOf(USER);
+        assertEquals(2, ledger.size());
+        assertEquals("beta", ledger.get(1).providerId());
+    }
+
+    /**
+     * Product rule 10: after three failures in a row a provider is not called for thirty seconds.
+     * Then one call is let through, and when it succeeds the provider is back.
+     */
+    @Test
+    public void testAFailingProviderIsSkippedUntilTheCooldownIsOver() {
+        alpha.failNextCalls(3);
+        for (int i = 0; i < 3; i++) {
+            assertEquals("beta", service.generate(textRequest(), SILENT).providerId());
+        }
+        assertEquals(CircuitBreaker.State.OPEN, registry.breakerOf("alpha").state());
+        assertEquals(3, alpha.callCount());
+
+        assertEquals("beta", service.generate(textRequest(), SILENT).providerId());
+        assertEquals(3, alpha.callCount());
+
+        clock.addAndGet(Duration.ofSeconds(30).toMillis());
+        assertEquals("alpha", service.generate(textRequest(), SILENT).providerId());
+        assertEquals(CircuitBreaker.State.CLOSED, registry.breakerOf("alpha").state());
+    }
+
+    /**
+     * Product rule 11: content that a provider refuses is not sent to another provider, and
+     * product rule 8: a request that did not succeed costs nothing.
+     * A refusal says nothing about the health of the provider, so three refusals in a row do not switch it off.
+     */
+    @Test
+    public void testRefusedContentIsNotSentToAnotherProvider() {
+        for (int i = 0; i < 3; i++) {
+            alpha.refuseNextCall();
+            GenerationResult result = service.generate(textRequest(), SILENT);
+            assertEquals(Status.FAILED, result.status());
+            assertEquals(Reason.REFUSED, result.reason());
+        }
+
+        assertEquals(0, beta.callCount());
+        assertEquals(Money.ofDollars("5.00"), service.balanceOf(USER));
+        assertEquals(Money.ZERO, accounts.walletOf(USER).held());
+        assertEquals("alpha", service.generate(textRequest(), SILENT).providerId());
+    }
+
+    /**
+     * Product rule 8: when every provider of the model is down, the request fails, nothing is charged and nothing stays on hold.
+     */
+    @Test
+    public void testNothingIsChargedWhenEveryProviderIsDown() {
+        alpha.failNextCalls(1);
+        beta.failNextCalls(1);
+
+        GenerationResult result = service.generate(textRequest(), SILENT);
+
+        assertEquals(Status.FAILED, result.status());
+        assertEquals(Reason.PROVIDERS_UNAVAILABLE, result.reason());
+        assertEquals(Money.ofDollars("5.00"), service.balanceOf(USER));
+        assertEquals(Money.ZERO, accounts.walletOf(USER).held());
+    }
+
+    /**
+     * Adding a provider takes one new class, one call of register and one line in the catalog.
+     * No class of the chain, the wallet or the catalog is changed.
+     */
+    @Test
+    public void testANewProviderNeedsOneClassAndOneCatalogLine() {
+        ModelProvider gamma = new ModelProvider() {
+            @Override
+            public String id() {
+                return "gamma";
+            }
+
+            @Override
+            public ProviderResult generate(
+                    String upstreamModel, GenerationRequest request, GenerationListener listener) {
+                return new ProviderResult("gamma://" + upstreamModel, Usage.ofImages(1));
+            }
+        };
+        registry.register(gamma);
+        catalog.add(new ModelSpec("image-saver", "Image S", Modality.IMAGE, Tier.SAVER,
+                new PerImagePricing(Money.ofDollars("0.01")),
+                List.of(new ModelSpec.Offer("gamma", "g-image"))));
+        GenerationRequest request = GenerationRequest.builder(USER, Modality.IMAGE, "a red bike")
+                .tier(Tier.SAVER).build();
+
+        GenerationResult result = service.generate(request, SILENT);
+
+        assertEquals(Status.COMPLETED, result.status());
+        assertEquals("gamma", result.providerId());
+        assertEquals("gamma://g-image", result.output());
+        assertEquals(Money.ofDollars("0.01"), result.cost());
+    }
+
+    /**
+     * Product rule 12: when a provider breaks after the user has already seen a part of the text,
+     * no other provider starts the answer again, and the request costs nothing.
+     */
+    @Test
+    public void testTextThatAlreadyStartedIsNotStartedAgain() {
+        ModelProvider stutter = new ModelProvider() {
+            @Override
+            public String id() {
+                return "stutter";
+            }
+
+            @Override
+            public ProviderResult generate(
+                    String upstreamModel, GenerationRequest request, GenerationListener listener)
+                    throws ProviderException {
+                listener.onChunk("Once ");
+                throw new ProviderException("the connection broke", true);
+            }
+        };
+        registry.register(stutter);
+        catalog.add(new ModelSpec("text-saver", "Text S", Modality.TEXT, Tier.SAVER,
+                new PerTokenPricing(Money.ofDollars("1"), Money.ofDollars("5")),
+                List.of(new ModelSpec.Offer("stutter", "s-text"),
+                        new ModelSpec.Offer("beta", "b-text"))));
+        List<String> chunks = new ArrayList<>();
+        GenerationRequest request = GenerationRequest.builder(USER, Modality.TEXT, "hello")
+                .tier(Tier.SAVER).build();
+
+        GenerationResult result = service.generate(request, chunks::add);
+
+        assertEquals(Status.FAILED, result.status());
+        assertEquals(Reason.PROVIDERS_UNAVAILABLE, result.reason());
+        assertEquals(List.of("Once "), chunks);
+        assertEquals(0, beta.callCount());
+        assertEquals(Money.ofDollars("5.00"), service.balanceOf(USER));
+    }
+
+    /**
+     * An offer in the catalog may name a provider that is not switched on.
+     * Such an offer is skipped, and the next offer of the model is used.
+     */
+    @Test
+    public void testAnOfferOfAProviderThatIsNotSwitchedOnIsSkipped() {
+        catalog.add(new ModelSpec("image-saver", "Image S", Modality.IMAGE, Tier.SAVER,
+                new PerImagePricing(Money.ofDollars("0.01")),
+                List.of(new ModelSpec.Offer("nobody", "n-image"),
+                        new ModelSpec.Offer("beta", "b-image"))));
+        GenerationRequest request = GenerationRequest.builder(USER, Modality.IMAGE, "a red bike")
+                .tier(Tier.SAVER).build();
+
+        GenerationResult result = service.generate(request, SILENT);
+
+        assertEquals(Status.COMPLETED, result.status());
+        assertEquals("beta", result.providerId());
+    }
+
+    /**
+     * A provider with a bug throws something the chain does not expect.
+     * The error reaches the caller, and the money that was on hold for the request is given back.
+     */
+    @Test
+    public void testAnUnexpectedErrorGivesTheHoldBack() {
+        ModelProvider broken = new ModelProvider() {
+            @Override
+            public String id() {
+                return "broken";
+            }
+
+            @Override
+            public ProviderResult generate(
+                    String upstreamModel, GenerationRequest request, GenerationListener listener) {
+                throw new IllegalStateException("a bug in this provider");
+            }
+        };
+        registry.register(broken);
+        catalog.add(new ModelSpec("image-saver", "Image S", Modality.IMAGE, Tier.SAVER,
+                new PerImagePricing(Money.ofDollars("0.01")),
+                List.of(new ModelSpec.Offer("broken", "x-image"))));
+        GenerationRequest request = GenerationRequest.builder(USER, Modality.IMAGE, "a red bike")
+                .tier(Tier.SAVER).build();
+
+        assertThrows(IllegalStateException.class, () -> service.generate(request, SILENT));
+        assertEquals(Money.ZERO, accounts.walletOf(USER).held());
+        assertEquals(Money.ofDollars("5.00"), service.balanceOf(USER));
+    }
+
 }
 
 

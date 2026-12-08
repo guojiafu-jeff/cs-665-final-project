@@ -17,11 +17,13 @@ import edu.bu.met.cs665.core.Modality;
 import edu.bu.met.cs665.core.Money;
 import edu.bu.met.cs665.provider.ProviderRegistry;
 import edu.bu.met.cs665.routing.BillingHandler;
+import edu.bu.met.cs665.routing.ConfirmationHandler;
 import edu.bu.met.cs665.routing.EstimateHandler;
 import edu.bu.met.cs665.routing.ModelSelectionHandler;
 import edu.bu.met.cs665.routing.ProviderHandler;
 import edu.bu.met.cs665.routing.RoutingContext;
 import edu.bu.met.cs665.routing.RoutingHandler;
+import edu.bu.met.cs665.routing.SpendingLimitHandler;
 import edu.bu.met.cs665.wallet.Accounts;
 import edu.bu.met.cs665.wallet.BudgetPolicy;
 import edu.bu.met.cs665.wallet.LedgerEntry;
@@ -73,7 +75,10 @@ public final class GenerationService {
     private RoutingHandler buildChain(Modality modality) {
         RoutingHandler first = new ModelSelectionHandler(catalog);
         RoutingHandler last = first.linkTo(new EstimateHandler());
-        last.linkTo(new BillingHandler(accounts)).linkTo(new ProviderHandler(providers));
+        if (modality != Modality.TEXT) {
+            last = last.linkTo(new ConfirmationHandler(accounts));
+        }
+        last.linkTo(new SpendingLimitHandler(accounts)).linkTo(new BillingHandler(accounts)).linkTo(new ProviderHandler(providers));
         return first;
     }
 
